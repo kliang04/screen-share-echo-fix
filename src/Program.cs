@@ -14,8 +14,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Sonar and Discord screen-share echo fix for Windows")]
 [assembly: AssemblyProduct(RouteQuiet.Program.DisplayName)]
 [assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
-[assembly: AssemblyInformationalVersion("0.2.0-preview")]
+[assembly: AssemblyFileVersion("0.2.0.1")]
+[assembly: AssemblyInformationalVersion("0.2.0-preview.2")]
 
 namespace RouteQuiet
 {
@@ -26,14 +26,16 @@ namespace RouteQuiet
         [STAThread]
         private static void Main(string[] args)
         {
-            bool background = args.Any(argument =>
+            bool legacyTray = args.Any(argument =>
                 StringComparer.OrdinalIgnoreCase.Equals(argument, "--tray"));
+            bool launchAtSignIn = legacyTray || args.Any(argument =>
+                StringComparer.OrdinalIgnoreCase.Equals(argument, LoginStartup.Argument));
             bool firstInstance;
             using (var gate = new Mutex(true, @"Local\RouteQuiet.Dashboard.01", out firstInstance))
             {
                 if (!firstInstance)
                 {
-                    if (!background)
+                    if (!launchAtSignIn)
                         MessageBox.Show(DisplayName + " is already running. Open it from the notification area.",
                             DisplayName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
@@ -41,7 +43,11 @@ namespace RouteQuiet
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var app = new TrayApplication(background))
+                // Keep prior mute receipts available after upgrading from RouteQuiet.
+                var settings = new SettingsStore(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "RouteQuiet", "settings.json"));
+                using (var app = new TrayApplication(legacyTray, settings))
                     Application.Run(app);
             }
         }
@@ -50,27 +56,28 @@ namespace RouteQuiet
     internal sealed class TrayApplication : ApplicationContext
     {
         private readonly MainWindow window;
+        private readonly SettingsStore settings;
+        private readonly bool legacyTray;
         private readonly SonarEchoFix fix;
         private readonly NotifyIcon tray;
         private readonly Icon icon;
-        private readonly ToolStripMenuItem fixMenu;
-        private readonly ToolStripMenuItem startupMenu;
         private readonly System.Windows.Forms.Timer refreshTimer;
         private readonly SemaphoreSlim operation = new SemaphoreSlim(1, 1);
         private bool exiting;
         private bool disposed;
         private bool controlsBusy;
-        private string status = SonarEchoFix.ReadyMessage;
+        private string status;
         private int managed;
 
-        public TrayApplication(bool background)
+        public TrayApplication(bool legacyTray, SettingsStore settings)
         {
+            this.settings = settings;
+            this.legacyTray = legacyTray;
             var audio = new CoreAudio();
-            // Keep prior mute receipts available after upgrading from RouteQuiet.
-            var settings = new SettingsStore(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "RouteQuiet", "settings.json"));
             fix = new SonarEchoFix(settings, audio.Scan, audio.TrySetMute);
+            status = settings.LoadError ?? (fix.AutoFixEnabled
+                ? "Checking the Sonar playback path..."
+                : SonarEchoFix.ReadyMessage);
 
             icon = CreateTrayIcon();
             window = new MainWindow { Icon = icon };
@@ -85,16 +92,12 @@ namespace RouteQuiet
                     window.Hide();
                 }
             };
-            window.ToggleRequested += async () => await Refresh(false, fix.Toggle);
+            window.AutoFixChanged += async enabled => await Refresh(false, () => fix.SetAutoFix(enabled));
+            window.StartupChanged += async enabled => await Refresh(false, () => LoginStartup.Set(enabled));
+            window.StartInTrayChanged += async enabled => await Refresh(false, () => settings.SetStartInTray(enabled));
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Open " + Program.DisplayName, null, (sender, args) => window.ShowForUser());
-            fixMenu = new ToolStripMenuItem("Fix sharing echo", null, async (sender, args) =>
-                await Refresh(false, fix.Toggle));
-            menu.Items.Add(fixMenu);
-            startupMenu = new ToolStripMenuItem("Launch at sign-in", null, async (sender, args) =>
-                await Refresh(false, () => LoginStartup.Set(!LoginStartup.IsEnabled())));
-            menu.Items.Add(startupMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit and restore", null, async (sender, args) => await Quit());
             tray = new NotifyIcon { Icon = icon, Text = Program.DisplayName, Visible = true, ContextMenuStrip = menu };
@@ -107,9 +110,14 @@ namespace RouteQuiet
             RenderState();
             refreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             refreshTimer.Tick += async (sender, args) => await Refresh(true);
-            if (!background)
+            if (!StartsInTray)
                 window.ShowForUser();
             window.BeginInvoke(new Action(async () => await Refresh(true)));
+        }
+
+        private bool StartsInTray
+        {
+            get { return settings.State.StartInTray ?? legacyTray; }
         }
 
         private async Task Refresh(bool automatic, Action change = null)
@@ -154,12 +162,9 @@ namespace RouteQuiet
 
         private void RenderState()
         {
-            window.UpdateState(fix.Armed, controlsBusy, managed, status);
-            fixMenu.Text = fix.Armed ? "Stop fix" : "Fix sharing echo";
-            fixMenu.Enabled = !controlsBusy;
-            startupMenu.Checked = LoginStartup.IsEnabled();
-            startupMenu.Enabled = !controlsBusy;
-            tray.Text = Program.DisplayName + (fix.Armed ? " - fix on" : " - idle");
+            window.UpdateState(fix.AutoFixEnabled, LoginStartup.IsEnabled(),
+                StartsInTray, controlsBusy, managed, status);
+            tray.Text = Program.DisplayName + (fix.AutoFixEnabled ? " - automatic fix on" : " - idle");
         }
 
         private async Task Quit()
@@ -243,13 +248,25 @@ namespace RouteQuiet
 
     internal static class LoginStartup
     {
+        internal const string Argument = "--startup";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         // Reuse the existing startup slot so opting in replaces the previous executable.
         private const string EntryName = "RouteQuiet";
 
+        private static string QuotedExecutable
+        {
+            get { return "\"" + Application.ExecutablePath + "\""; }
+        }
+
         private static string Command
         {
-            get { return "\"" + Application.ExecutablePath + "\" --tray"; }
+            get { return QuotedExecutable + " " + Argument; }
+        }
+
+        private static bool MatchesCurrentExecutable(string command)
+        {
+            return StringComparer.OrdinalIgnoreCase.Equals(command, Command)
+                || StringComparer.OrdinalIgnoreCase.Equals(command, QuotedExecutable + " --tray");
         }
 
         public static bool IsEnabled()
@@ -257,8 +274,7 @@ namespace RouteQuiet
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
-                    return key != null && StringComparer.OrdinalIgnoreCase.Equals(
-                        key.GetValue(EntryName) as string, Command);
+                    return key != null && MatchesCurrentExecutable(key.GetValue(EntryName) as string);
             }
             catch (UnauthorizedAccessException) { return false; }
             catch (System.Security.SecurityException) { return false; }
@@ -272,7 +288,7 @@ namespace RouteQuiet
                     throw new InvalidOperationException("Windows sign-in settings are not accessible.");
                 if (enabled)
                     key.SetValue(EntryName, Command, RegistryValueKind.String);
-                else
+                else if (MatchesCurrentExecutable(key.GetValue(EntryName) as string))
                     key.DeleteValue(EntryName, false);
             }
         }

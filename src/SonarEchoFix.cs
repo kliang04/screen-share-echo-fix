@@ -6,7 +6,7 @@ namespace RouteQuiet
 {
     internal sealed class SonarEchoFix
     {
-        public const string ReadyMessage = "Start sharing in Discord with sound, then click Fix sharing echo.";
+        public const string ReadyMessage = "Turn on automatic detection to watch the Sonar playback path.";
         private const string SonarDriver = " (SteelSeries Sonar Virtual Audio Device)";
         private static readonly StringComparer DeviceNames = StringComparer.OrdinalIgnoreCase;
         private static readonly HashSet<string> DiscordExecutables =
@@ -26,19 +26,22 @@ namespace RouteQuiet
             policy = new AudioPolicy(settings, setMute);
         }
 
-        public bool Armed { get; private set; }
-        public bool NeedsPolling { get { return Armed || settings.State.Receipts.Count != 0; } }
-
-        public void Toggle()
+        public bool AutoFixEnabled { get { return settings.State.AutoFix; } }
+        public bool NeedsPolling
         {
-            Armed = !Armed;
+            get { return settings.LoadError == null && (AutoFixEnabled || settings.State.Receipts.Count != 0); }
+        }
+
+        public void SetAutoFix(bool enabled)
+        {
+            settings.SetAutoFix(enabled);
         }
 
         public PolicyResult Update(bool restoreOnly)
         {
             if (settings.LoadError != null)
                 return new PolicyResult { Status = settings.LoadError };
-            bool fixRequested = Armed && !restoreOnly;
+            bool fixRequested = AutoFixEnabled && !restoreOnly;
             if (!fixRequested && settings.State.Receipts.Count == 0)
                 return new PolicyResult { Status = ReadyMessage };
 
@@ -55,7 +58,7 @@ namespace RouteQuiet
                     if (active.Any(session => !session.IsMuted))
                         result.Status = "Waiting to recheck the Discord playback session.";
                     else if (result.ManagedCount > 0)
-                        result.Status = "The Sonar playback path is muted. Stop the fix when sharing ends.";
+                        result.Status = "The Sonar playback path is muted.";
                     else if (active.Length > 0)
                         result.Status = "The Sonar playback path is already muted.";
                 }

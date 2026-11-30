@@ -10,22 +10,22 @@ namespace RouteQuiet
         private const string AppName = "Screen Share Echo Fix";
         private static readonly Color Background = Color.FromArgb(34, 34, 43);
         private static readonly Color Inset = Color.FromArgb(25, 25, 34);
+        private static readonly Color SettingsSurface = Color.FromArgb(42, 41, 55);
         private static readonly Color Foreground = Color.FromArgb(244, 243, 252);
         private static readonly Color Secondary = Color.FromArgb(190, 187, 206);
         private static readonly Color Violet = Color.FromArgb(192, 182, 255);
         private static readonly Color Indigo = Color.FromArgb(83, 72, 175);
-        private static readonly Color IndigoHover = Color.FromArgb(100, 88, 198);
-        private static readonly Color StopRed = Color.FromArgb(153, 52, 76);
-        private static readonly Color StopHover = Color.FromArgb(176, 64, 90);
         private static readonly Color Accent = Color.FromArgb(144, 223, 172);
 
         private readonly Font titleFont = new Font("Segoe UI", 20, FontStyle.Bold);
         private readonly Font bodyFont = new Font("Segoe UI", 10);
-        private readonly Font actionFont = new Font("Segoe UI", 11, FontStyle.Bold);
         private readonly ToolTip statusTip = new ToolTip();
         private readonly Label statusText;
         private readonly Panel stateDot;
-        private readonly Button toggleButton;
+        private readonly CheckBox autoFixCheck;
+        private readonly CheckBox startupCheck;
+        private readonly CheckBox trayCheck;
+        private bool applyingSettings;
 
         public MainWindow()
         {
@@ -37,14 +37,14 @@ namespace RouteQuiet
             MaximizeBox = false;
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(440, 270);
-            MinimumSize = new Size(432, 300);
+            ClientSize = new Size(440, 336);
+            MinimumSize = new Size(432, 363);
 
             var root = CreateLayout(1, 3, Background);
             root.Padding = new Padding(24, 19, 24, 22);
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
             root.Controls.Add(CreateHeader(), 0, 0);
 
             var statusCard = CreateLayout(2, 1, Inset);
@@ -60,40 +60,48 @@ namespace RouteQuiet
             statusCard.Controls.Add(statusText, 1, 0);
             root.Controls.Add(statusCard, 0, 1);
 
-            toggleButton = new Button
-            {
-                Dock = DockStyle.Fill,
-                Margin = Padding.Empty,
-                FlatStyle = FlatStyle.Flat,
-                UseVisualStyleBackColor = false,
-                Font = actionFont,
-                ForeColor = Foreground,
-                Cursor = Cursors.Hand
-            };
-            toggleButton.FlatAppearance.BorderSize = 0;
-            toggleButton.Click += delegate
-            {
-                Action handler = ToggleRequested;
-                if (toggleButton.Enabled && handler != null)
-                    handler();
-            };
-            toggleButton.Paint += PaintDisabledButton;
-            root.Controls.Add(toggleButton, 0, 2);
+            autoFixCheck = CreateSetting("&Automatically detect and mute", 0);
+            startupCheck = CreateSetting("Start &with Windows", 1);
+            trayCheck = CreateSetting("Start in system &tray", 2);
+            autoFixCheck.CheckedChanged += delegate { RaiseSettingChange(AutoFixChanged, autoFixCheck); };
+            startupCheck.CheckedChanged += delegate { RaiseSettingChange(StartupChanged, startupCheck); };
+            trayCheck.CheckedChanged += delegate { RaiseSettingChange(StartInTrayChanged, trayCheck); };
+
+            var settings = CreateLayout(1, 3, SettingsSurface);
+            settings.Padding = new Padding(13, 5, 13, 5);
+            settings.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 3));
+            settings.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 3));
+            settings.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 3));
+            settings.Controls.Add(autoFixCheck, 0, 0);
+            settings.Controls.Add(startupCheck, 0, 1);
+            settings.Controls.Add(trayCheck, 0, 2);
+            root.Controls.Add(settings, 0, 2);
             Controls.Add(root);
-            AcceptButton = toggleButton;
-            ActiveControl = toggleButton;
-            UpdateState(false, true, 0, "Starting " + AppName + "\u2026");
+            UpdateState(false, false, false, true, 0, "Starting " + AppName + "\u2026");
         }
 
-        public event Action ToggleRequested;
+        public event Action<bool> AutoFixChanged;
+        public event Action<bool> StartupChanged;
+        public event Action<bool> StartInTrayChanged;
 
-        public void UpdateState(bool armed, bool busy, int mutedCount, string status)
+        public void UpdateState(bool autoFix, bool launchAtSignIn, bool startInTray, bool busy, int mutedCount, string status)
         {
-            toggleButton.Text = armed ? "&Stop fix" : "&Fix sharing echo";
-            toggleButton.Enabled = !busy;
-            toggleButton.BackColor = busy ? Color.FromArgb(59, 58, 76) : (armed ? StopRed : Indigo);
-            toggleButton.FlatAppearance.MouseOverBackColor = armed ? StopHover : IndigoHover;
-            stateDot.ForeColor = armed && mutedCount > 0 ? Accent : (armed ? Violet : Secondary);
+            applyingSettings = true;
+            try
+            {
+                autoFixCheck.Checked = autoFix;
+                startupCheck.Checked = launchAtSignIn;
+                trayCheck.Checked = startInTray;
+                autoFixCheck.Enabled = !busy;
+                startupCheck.Enabled = !busy;
+                trayCheck.Enabled = !busy;
+            }
+            finally
+            {
+                applyingSettings = false;
+            }
+
+            stateDot.ForeColor = autoFix ? (mutedCount > 0 ? Accent : Violet) : Secondary;
             statusText.Text = status ?? "";
             if (statusTip.GetToolTip(statusText) != statusText.Text)
                 statusTip.SetToolTip(statusText, statusText.Text);
@@ -115,7 +123,6 @@ namespace RouteQuiet
             {
                 titleFont.Dispose();
                 bodyFont.Dispose();
-                actionFont.Dispose();
                 statusTip.Dispose();
             }
         }
@@ -177,6 +184,33 @@ namespace RouteQuiet
             };
         }
 
+        private CheckBox CreateSetting(string text, int tabIndex)
+        {
+            var checkbox = new CheckBox
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = new Padding(4, 0, 0, 0),
+                TabIndex = tabIndex,
+                FlatStyle = FlatStyle.Flat,
+                UseVisualStyleBackColor = false,
+                BackColor = SettingsSurface,
+                ForeColor = Foreground,
+                Font = bodyFont
+            };
+            checkbox.FlatAppearance.BorderColor = Secondary;
+            checkbox.FlatAppearance.CheckedBackColor = Indigo;
+            checkbox.FlatAppearance.MouseOverBackColor = Color.FromArgb(57, 52, 91);
+            return checkbox;
+        }
+
+        private void RaiseSettingChange(Action<bool> handler, CheckBox checkbox)
+        {
+            if (!applyingSettings && checkbox.Enabled && handler != null)
+                handler(checkbox.Checked);
+        }
+
         private static void PaintWaveform(object sender, PaintEventArgs args)
         {
             Control mark = (Control)sender;
@@ -198,17 +232,6 @@ namespace RouteQuiet
             args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var fill = new SolidBrush(dot.ForeColor))
                 args.Graphics.FillEllipse(fill, dot.ClientRectangle);
-        }
-
-        private static void PaintDisabledButton(object sender, PaintEventArgs args)
-        {
-            var button = (Button)sender;
-            if (button.Enabled)
-                return;
-
-            args.Graphics.Clear(button.BackColor);
-            TextRenderer.DrawText(args.Graphics, button.Text, button.Font, button.ClientRectangle, Secondary,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.HidePrefix);
         }
     }
 }

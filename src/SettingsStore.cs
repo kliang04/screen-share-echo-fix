@@ -10,6 +10,8 @@ namespace RouteQuiet
     internal sealed class SavedState
     {
         [DataMember] public List<MuteReceipt> Receipts = new List<MuteReceipt>();
+        [DataMember(EmitDefaultValue = false)] public bool AutoFix;
+        [DataMember(EmitDefaultValue = false)] public bool? StartInTray;
     }
 
     internal sealed class SettingsStore
@@ -41,6 +43,30 @@ namespace RouteQuiet
             {
                 State = new SavedState();
                 LoadError = "Settings could not be read. Audio controls are paused. " + error.Message;
+            }
+        }
+
+        public void SetAutoFix(bool enabled)
+        {
+            bool previous = State.AutoFix;
+            State.AutoFix = enabled;
+            try { Save(); }
+            catch
+            {
+                State.AutoFix = previous;
+                throw;
+            }
+        }
+
+        public void SetStartInTray(bool enabled)
+        {
+            bool? previous = State.StartInTray;
+            State.StartInTray = enabled;
+            try { Save(); }
+            catch
+            {
+                State.StartInTray = previous;
+                throw;
             }
         }
 

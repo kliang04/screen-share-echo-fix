@@ -21,8 +21,13 @@ namespace RouteQuiet
                 File.Delete(path);
                 CheckUnsupportedRoutes(path);
                 File.Delete(path);
+                CheckPersistentOptions(path);
+                File.Delete(path);
+                CheckSettingsRollback(path);
+                File.Delete(path);
                 CheckLegacyRecovery(path);
-                Console.WriteLine("Passed: no idle scanning, exact Sonar and Discord targeting, late sessions, mute restoration, unavailable and ambiguous routes, legacy recovery.");
+                CheckUnreadableSettings(path);
+                Console.WriteLine("Passed exact route targeting, late sessions, mute ownership, unavailable and ambiguous routes, persistent options, settings rollback, legacy recovery, and unreadable settings.");
                 return 0;
             }
             finally
@@ -59,9 +64,9 @@ namespace RouteQuiet
                 return true;
             });
 
-            Assert(!fix.NeedsPolling && fix.Update(false).ManagedCount == 0 && reads == 0,
+            Assert(!fix.AutoFixEnabled && !fix.NeedsPolling && fix.Update(false).ManagedCount == 0 && reads == 0,
                 "Idle starts without polling or changing audio.");
-            fix.Toggle();
+            fix.SetAutoFix(true);
             Assert(fix.NeedsPolling && fix.Update(false).ManagedCount == 0 && writes.Count == 0,
                 "Waits for active playback and preserves an existing mute.");
             echo.Active = true;
@@ -71,11 +76,13 @@ namespace RouteQuiet
 
             var late = AddSession(snapshot, "mic", "later", "discord.exe", true, false);
             Assert(fix.Update(false).ManagedCount == 2 && late.IsMuted, "New sessions on the same path are covered.");
-            fix.Toggle();
-            Assert(fix.Update(false).PendingRestores == 0 && !fix.NeedsPolling, "Stopping clears owned mutes.");
-            Assert(!echo.IsMuted && !late.IsMuted && previousMute.IsMuted, "Existing mute survives a stop.");
+            fix.SetAutoFix(false);
+            Assert(!fix.AutoFixEnabled && fix.Update(false).PendingRestores == 0 && !fix.NeedsPolling,
+                "Turning off detection clears owned mutes and stops regular polling.");
+            Assert(!echo.IsMuted && !late.IsMuted && previousMute.IsMuted, "Existing mute survives disabling detection.");
             Assert(writes.SequenceEqual(new[] { "echo:mute", "later:mute", "echo:restore", "later:restore" }),
                 "Only the session changes owned by the fix are written.");
+            Assert(!new SettingsStore(path).State.AutoFix, "Detection remains off after reload.");
         }
 
         private static void CheckUnsupportedRoutes(string path)
@@ -89,7 +96,7 @@ namespace RouteQuiet
             var settings = new SettingsStore(path);
             int writes = 0;
             var fix = new SonarEchoFix(settings, () => snapshot, (session, muted) => { writes++; return true; });
-            fix.Toggle();
+            fix.SetAutoFix(true);
             Assert(fix.Update(false).ManagedCount == 0 && writes == 0, "No mute without separate Sonar listening.");
             var chat = AddSession(snapshot, "chat", "listen", Discord, true, false);
             snapshot.SkippedEndpoints = 1;
@@ -106,6 +113,76 @@ namespace RouteQuiet
                 "Loss of the separate listening route restores the mute.");
         }
 
+        private static void CheckPersistentOptions(string path)
+        {
+            var settings = new SettingsStore(path);
+            Assert(!settings.State.AutoFix && !settings.State.StartInTray.HasValue,
+                "A fresh installation leaves detection off and has no tray preference.");
+            settings.SetStartInTray(true);
+            settings = new SettingsStore(path);
+            Assert(settings.State.StartInTray == true && !settings.State.AutoFix,
+                "Turning on tray startup persists without enabling detection.");
+            settings.SetAutoFix(true);
+            settings = new SettingsStore(path);
+            Assert(settings.State.StartInTray == true && settings.State.AutoFix,
+                "Enabling detection keeps the existing tray startup preference.");
+            settings.SetStartInTray(false);
+            settings = new SettingsStore(path);
+            Assert(settings.State.StartInTray == false && settings.State.AutoFix,
+                "Explicitly turning off tray startup persists and keeps detection enabled.");
+
+            var snapshot = new AudioSnapshot();
+            AddEndpoint(snapshot, "mic", "SteelSeries Sonar - Microphone");
+            AddEndpoint(snapshot, "chat", "SteelSeries Sonar - Chat");
+            var echo = AddSession(snapshot, "mic", "echo", Discord, true, false);
+            var listening = AddSession(snapshot, "chat", "listening", Discord, true, false);
+            var writes = new List<bool>();
+            var fix = new SonarEchoFix(settings, () => snapshot, (session, mute) =>
+            {
+                Assert(session == echo, "Only the echo session can be changed.");
+                writes.Add(mute);
+                return true;
+            });
+            Assert(fix.AutoFixEnabled && fix.NeedsPolling && fix.Update(false).ManagedCount == 1 && echo.IsMuted,
+                "Loaded detection enables the automatic fix on the first update.");
+            Assert(fix.Update(true).PendingRestores == 0 && !echo.IsMuted && !listening.IsMuted,
+                "The quit update restores the echo session and leaves the listening session available.");
+            Assert(writes.SequenceEqual(new[] { true, false }), "The quit update only restores owned mutes.");
+            var quitState = new SettingsStore(path).State;
+            Assert(quitState.AutoFix && quitState.StartInTray == false && quitState.Receipts.Count == 0,
+                "Quitting clears the mute receipt while retaining both preferences.");
+        }
+
+        private static void CheckSettingsRollback(string path)
+        {
+            var settings = new SettingsStore(path);
+            settings.SetAutoFix(true);
+            string temporaryPath = path + ".tmp";
+            Directory.CreateDirectory(temporaryPath);
+            try
+            {
+                AssertWriteRejected(() => settings.SetAutoFix(false));
+                AssertWriteRejected(() => settings.SetStartInTray(true));
+                Assert(settings.State.AutoFix && !settings.State.StartInTray.HasValue,
+                    "Failed writes roll back both options in memory.");
+                var persisted = new SettingsStore(path).State;
+                Assert(persisted.AutoFix && !persisted.StartInTray.HasValue,
+                    "Failed writes leave the saved preferences intact.");
+            }
+            finally
+            {
+                Directory.Delete(temporaryPath);
+            }
+        }
+
+        private static void AssertWriteRejected(Action write)
+        {
+            try { write(); }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+            throw new InvalidOperationException("The test settings path should reject writes.");
+        }
+
         private static void CheckLegacyRecovery(string path)
         {
             var snapshot = new AudioSnapshot();
@@ -116,6 +193,8 @@ namespace RouteQuiet
             var existing = AddSession(snapshot, "old", "legacy", "Player.exe", false, true);
             var manual = AddSession(snapshot, "old", "manual", "Player.exe", true, true);
             var settings = new SettingsStore(path);
+            Assert(!settings.State.AutoFix && !settings.State.StartInTray.HasValue,
+                "Old rule fields leave the new preferences at their defaults.");
             int writes = 0;
             var fix = new SonarEchoFix(settings, () => snapshot, (session, mute) =>
             {
@@ -128,8 +207,23 @@ namespace RouteQuiet
             Assert(fix.Update(false).PendingRestores == 1 && fix.NeedsPolling, "Unavailable recovery remains queued.");
             AddEndpoint(snapshot, "old", "Speakers (USB)");
             snapshot.Sessions.AddRange(new[] { existing, manual });
-            Assert(fix.Update(false).PendingRestores == 0 && writes == 1 && !fix.Armed && manual.IsMuted,
+            Assert(fix.Update(false).PendingRestores == 0 && writes == 1 && !fix.AutoFixEnabled
+                && !existing.IsMuted && manual.IsMuted,
                 "An interrupted old session can be recovered without reviving the old rule.");
+        }
+
+        private static void CheckUnreadableSettings(string path)
+        {
+            const string corruptSettings = "{\"AutoFix\":true,\"Receipts\":[";
+            File.WriteAllText(path, corruptSettings);
+            var settings = new SettingsStore(path);
+            var fix = new SonarEchoFix(settings,
+                () => { throw new InvalidOperationException("Unreadable settings must pause audio scans."); },
+                (session, mute) => { throw new InvalidOperationException("Unreadable settings must pause audio writes."); });
+            Assert(settings.LoadError != null && !fix.NeedsPolling && fix.Update(false).Status == settings.LoadError
+                && fix.Update(true).Status == settings.LoadError,
+                "Unreadable settings pause detection and restoration and surface the error.");
+            Assert(File.ReadAllText(path) == corruptSettings, "Unreadable settings are left intact for recovery.");
         }
 
         private static void AddEndpoint(AudioSnapshot snapshot, string id, string name)
