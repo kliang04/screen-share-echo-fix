@@ -14,8 +14,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Sonar and Discord screen-share echo fix for Windows")]
 [assembly: AssemblyProduct(RouteQuiet.Program.DisplayName)]
 [assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.1")]
-[assembly: AssemblyInformationalVersion("0.2.0-preview.2")]
+[assembly: AssemblyFileVersion("0.2.0.2")]
+[assembly: AssemblyInformationalVersion("0.2.0")]
 
 namespace RouteQuiet
 {

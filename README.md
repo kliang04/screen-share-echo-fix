@@ -6,7 +6,7 @@ Screen Share Echo Fix is a small Windows tray utility for echo during Discord sc
 
 ## Run
 
-The app runs on 64-bit Windows with .NET Framework 4.8 or newer.
+The app runs on 64-bit Windows with .NET Framework 4.8 or newer. [Download ScreenShareEchoFix.exe](https://github.com/kliang04/screen-share-echo-fix/releases/latest/download/ScreenShareEchoFix.exe)
 
 - **Automatically detect and mute** watches for Discord's matching Sonar playback path and mutes it when active.
 - **Start with Windows** opens the app when you sign in.
