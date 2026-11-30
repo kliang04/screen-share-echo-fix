@@ -5,12 +5,10 @@ using System.Runtime.Serialization;
 
 namespace RouteQuiet
 {
-    [DataContract]
     internal sealed class MuteRule
     {
-        [DataMember] public string EndpointId;
-        [DataMember] public string EndpointName;
-        [DataMember] public string Application;
+        public string EndpointId;
+        public string Application;
 
         public bool Matches(AudioSessionInfo session)
         {
@@ -46,7 +44,6 @@ namespace RouteQuiet
 
     internal sealed class PolicyResult
     {
-        public AudioSnapshot Snapshot;
         public int ManagedCount;
         public int PendingRestores;
         public string Status;
@@ -55,70 +52,40 @@ namespace RouteQuiet
     internal sealed class AudioPolicy
     {
         private readonly SettingsStore settings;
-        private readonly Func<AudioSnapshot> scan;
         private readonly Func<AudioSessionInfo, bool, bool> setMute;
 
-        public AudioPolicy(SettingsStore settings, Func<AudioSnapshot> scan,
-            Func<AudioSessionInfo, bool, bool> setMute)
+        public AudioPolicy(SettingsStore settings, Func<AudioSessionInfo, bool, bool> setMute)
         {
             this.settings = settings;
-            this.scan = scan;
             this.setMute = setMute;
         }
 
-        public MuteRule Rule { get { return settings.State.Rule; } }
-        public bool Enabled { get { return settings.State.Enabled && Rule != null; } }
-
-        public void SelectRule(AudioSessionInfo session)
+        public PolicyResult Update(AudioSnapshot snapshot, MuteRule target)
         {
-            if (session == null)
-            {
-                settings.ChangeRule(null, false);
-                return;
-            }
-            if (String.IsNullOrWhiteSpace(session.Application) || String.IsNullOrWhiteSpace(session.EndpointId))
-                throw new InvalidOperationException("Select a session with an identifiable application.");
-
-            settings.ChangeRule(new MuteRule {
-                EndpointId = session.EndpointId,
-                EndpointName = session.EndpointName,
-                Application = session.Application
-            }, false);
-        }
-
-        public void Toggle()
-        {
-            if (Rule != null)
-                settings.ChangeRule(Rule, !Enabled);
-        }
-
-        public PolicyResult Update(bool restoreOnly)
-        {
-            var result = new PolicyResult { Snapshot = scan() };
+            var result = new PolicyResult();
             if (settings.LoadError != null)
             {
                 result.Status = settings.LoadError;
                 return result;
             }
 
-            bool protecting = Enabled && !restoreOnly;
             bool journalChanged = false;
             foreach (MuteReceipt entry in settings.State.Receipts.ToArray())
             {
-                AudioSessionInfo session = result.Snapshot.Sessions.FirstOrDefault(entry.Matches);
+                AudioSessionInfo session = snapshot.Sessions.FirstOrDefault(entry.Matches);
                 if (session == null)
                 {
                     // A device may be temporarily unavailable. Only drop receipts after a complete
                     // scan of a present endpoint confirms that this session instance has ended.
-                    if (result.Snapshot.SkippedEndpoints == 0
-                        && result.Snapshot.Endpoints.Any(endpoint =>
+                    if (snapshot.SkippedEndpoints == 0
+                        && snapshot.Endpoints.Any(endpoint =>
                             StringComparer.OrdinalIgnoreCase.Equals(endpoint.Id, entry.EndpointId)))
                         journalChanged |= settings.State.Receipts.Remove(entry);
-                    else if (!protecting)
+                    else if (target == null)
                         result.PendingRestores++;
                     continue;
                 }
-                if (protecting && Rule.Matches(session) && session.IsMuted)
+                if (target != null && target.Matches(session) && session.IsMuted)
                 {
                     result.ManagedCount++;
                     continue;
@@ -136,13 +103,11 @@ namespace RouteQuiet
             if (journalChanged)
                 settings.Save();
 
-            int matched = 0;
-            if (protecting)
+            if (target != null)
             {
-                foreach (AudioSessionInfo session in result.Snapshot.Sessions.Where(
-                    item => item.Active && Rule.Matches(item)))
+                foreach (AudioSessionInfo session in snapshot.Sessions.Where(
+                    item => item.Active && target.Matches(item)))
                 {
-                    matched++;
                     if (session.IsMuted)
                         continue;
 
@@ -170,23 +135,9 @@ namespace RouteQuiet
                 }
             }
 
-            result.Status = GetStatus(result, protecting, matched);
-            return result;
-        }
-
-        private string GetStatus(PolicyResult result, bool protecting, int matched)
-        {
             if (result.PendingRestores > 0)
-                return "Some tracked sessions are unavailable. RouteQuiet will retry when they return.";
-            if (result.Snapshot.SkippedEndpoints > 0)
-                return "Some Windows audio entries could not be read. Refresh to try again.";
-            if (!protecting)
-                return Rule == null ? "Choose an application session to create a rule." : "Protection paused.";
-            if (matched == 0)
-                return "Waiting for the selected application to play on the selected device.";
-            return result.ManagedCount > 0
-                ? "Protection is applying your rule to the selected playback path."
-                : "Matching sessions are already muted or changed while being checked.";
+                result.Status = "Some playback sessions are unavailable. The app will retry restoring them.";
+            return result;
         }
     }
 }

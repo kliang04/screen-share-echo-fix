@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
@@ -6,97 +7,145 @@ namespace RouteQuiet
 {
     internal static class PolicyTests
     {
+        private const string Discord = "Discord.exe";
+        private const string Driver = " (SteelSeries Sonar Virtual Audio Device)";
+
         private static int Main()
         {
-            string dataDirectory = Path.Combine(Path.GetTempPath(), "RouteQuiet-tests-" + Guid.NewGuid());
-            Directory.CreateDirectory(dataDirectory);
-            string dataPath = Path.Combine(dataDirectory, "test-settings.json");
+            string directory = Path.Combine(Path.GetTempPath(), "RouteQuiet-tests-" + Guid.NewGuid());
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, "test-settings.json");
             try
             {
-                CheckRuleAndRecovery(dataPath);
-                File.Delete(dataPath);
-                CheckChangedSession(dataPath);
-                Console.WriteLine("Passed: opt-in, rule scope, pre-muted sessions, late sessions, recovery, unavailable endpoints, and failed writes.");
+                CheckScopeAndRestore(path);
+                File.Delete(path);
+                CheckUnsupportedRoutes(path);
+                File.Delete(path);
+                CheckLegacyRecovery(path);
+                Console.WriteLine("Passed: no idle scanning, exact Sonar and Discord targeting, late sessions, mute restoration, unavailable and ambiguous routes, legacy recovery.");
                 return 0;
             }
             finally
             {
-                File.Delete(dataPath);
-                File.Delete(dataPath + ".tmp");
-                Directory.Delete(dataDirectory);
+                File.Delete(path);
+                File.Delete(path + ".tmp");
+                Directory.Delete(directory);
             }
         }
 
-        private static void CheckRuleAndRecovery(string dataPath)
+        private static void CheckScopeAndRestore(string path)
         {
             var snapshot = new AudioSnapshot();
-            snapshot.Endpoints.Add(new AudioEndpointInfo { Id = "headset", Name = "Headset" });
-            snapshot.Endpoints.Add(new AudioEndpointInfo { Id = "speakers", Name = "Speakers" });
-            var selected = Session("headset", "voice", "Discord.exe", false, true);
-            var priorMute = Session("headset", "already-muted", "Discord.exe", true, true);
-            var otherDevice = Session("speakers", "other-device", "Discord.exe", false, true);
-            var otherApplication = Session("headset", "media", "Player.exe", false, true);
-            var inactive = Session("headset", "inactive", "Discord.exe", false, false);
-            snapshot.Sessions.AddRange(new[] { selected, priorMute, otherDevice, otherApplication, inactive });
-
-            var settings = new SettingsStore(dataPath);
-            var policy = new AudioPolicy(settings, () => snapshot, (session, value) =>
+            AddEndpoint(snapshot, "mic", "SteelSeries Sonar - Microphone" + Driver);
+            AddEndpoint(snapshot, "chat", "SteelSeries Sonar \u2013 Chat" + Driver);
+            AddEndpoint(snapshot, "game", "SteelSeries Sonar - Gaming" + Driver);
+            AddEndpoint(snapshot, "speaker", "Speakers (Other Device)");
+            var echo = AddSession(snapshot, "mic", "echo", Discord, false, false);
+            var previousMute = AddSession(snapshot, "mic", "existing", Discord, true, true);
+            var chat = AddSession(snapshot, "chat", "chat", Discord, false, false);
+            var game = AddSession(snapshot, "game", "game", Discord, true, false);
+            var speaker = AddSession(snapshot, "speaker", "direct", Discord, true, false);
+            var otherApp = AddSession(snapshot, "mic", "other-app", "DiscordRecording.exe", true, false);
+            var nonDiscord = AddSession(snapshot, "mic", "music", "Player.exe", true, false);
+            var writes = new List<string>();
+            var settings = new SettingsStore(path);
+            int reads = 0;
+            var fix = new SonarEchoFix(settings, () => { reads++; return snapshot; }, (session, muted) =>
             {
-                if (value)
-                {
-                    var journal = new SettingsStore(dataPath);
-                    Assert(journal.State.Receipts.Any(receipt => receipt.Matches(session)),
-                        "A new mute must have a durable recovery receipt before the write.");
-                }
+                if (muted)
+                    Assert(new SettingsStore(path).State.Receipts.Any(receipt => receipt.Matches(session)),
+                        "Journal records the original state before muting.");
+                writes.Add(session.InstanceId + (muted ? ":mute" : ":restore"));
                 return true;
             });
-            Assert(policy.Update(false).ManagedCount == 0 && !selected.IsMuted, "New state is read-only.");
-            policy.SelectRule(selected);
-            Assert(policy.Update(false).ManagedCount == 0 && !selected.IsMuted, "Choosing a rule does not activate it.");
-            policy.Toggle();
-            Assert(policy.Update(false).ManagedCount == 1 && selected.IsMuted, "Chosen session is managed.");
-            Assert(!otherDevice.IsMuted && !otherApplication.IsMuted && !inactive.IsMuted,
-                "The rule only matches active sessions on the selected application and endpoint.");
 
-            var newSession = Session("headset", "later", "discord.exe", false, true);
-            snapshot.Sessions.Add(newSession);
-            Assert(policy.Update(false).ManagedCount == 2 && newSession.IsMuted, "New sessions match the enabled rule.");
-            policy.Toggle();
-            var restarted = new SettingsStore(dataPath);
-            Assert(!restarted.State.Enabled && restarted.State.Receipts.Count == 2, "Pause and recovery receipts persist.");
+            Assert(!fix.NeedsPolling && fix.Update(false).ManagedCount == 0 && reads == 0,
+                "Idle starts without polling or changing audio.");
+            fix.Toggle();
+            Assert(fix.NeedsPolling && fix.Update(false).ManagedCount == 0 && writes.Count == 0,
+                "Waits for active playback and preserves an existing mute.");
+            echo.Active = true;
+            Assert(fix.Update(false).ManagedCount == 1 && echo.IsMuted, "The target becomes managed when active.");
+            Assert(!chat.IsMuted && !game.IsMuted && !speaker.IsMuted && !otherApp.IsMuted && !nonDiscord.IsMuted,
+                "Only exact Discord apps on the named Sonar playback path are muted.");
 
-            snapshot.Endpoints.Clear();
-            snapshot.Sessions.Clear();
-            var recovery = new AudioPolicy(restarted, () => snapshot, (session, value) => true);
-            Assert(recovery.Update(false).PendingRestores == 2, "Removed hardware leaves recovery receipts intact.");
-            snapshot.Endpoints.Add(new AudioEndpointInfo { Id = "headset", Name = "Headset" });
-            snapshot.Sessions.AddRange(new[] { selected, newSession, priorMute });
-            Assert(recovery.Update(false).PendingRestores == 0, "Available owned sessions are restored.");
-            Assert(!selected.IsMuted && !newSession.IsMuted && priorMute.IsMuted,
-                "Recovery preserves an existing mute.");
-            Assert(new SettingsStore(dataPath).State.Receipts.Count == 0, "Successful restores clear the journal.");
+            var late = AddSession(snapshot, "mic", "later", "discord.exe", true, false);
+            Assert(fix.Update(false).ManagedCount == 2 && late.IsMuted, "New sessions on the same path are covered.");
+            fix.Toggle();
+            Assert(fix.Update(false).PendingRestores == 0 && !fix.NeedsPolling, "Stopping clears owned mutes.");
+            Assert(!echo.IsMuted && !late.IsMuted && previousMute.IsMuted, "Existing mute survives a stop.");
+            Assert(writes.SequenceEqual(new[] { "echo:mute", "later:mute", "echo:restore", "later:restore" }),
+                "Only the session changes owned by the fix are written.");
         }
 
-        private static void CheckChangedSession(string dataPath)
+        private static void CheckUnsupportedRoutes(string path)
         {
             var snapshot = new AudioSnapshot();
-            snapshot.Endpoints.Add(new AudioEndpointInfo { Id = "headset", Name = "Headset" });
-            var selected = Session("headset", "voice", "Discord.exe", false, true);
-            snapshot.Sessions.Add(selected);
-            var settings = new SettingsStore(dataPath);
-            var policy = new AudioPolicy(settings, () => snapshot, (session, value) => false);
-            policy.SelectRule(selected);
-            policy.Toggle();
-            Assert(policy.Update(false).ManagedCount == 0 && !selected.IsMuted, "A failed write does not count as a mute.");
-            Assert(settings.State.Receipts.Count == 0, "An unchanged session has no recovery receipt.");
+            AddEndpoint(snapshot, "other-mic", "Microphone (USB)");
+            AddEndpoint(snapshot, "mic", "SteelSeries Sonar - Microphone");
+            AddEndpoint(snapshot, "chat", "SteelSeries Sonar - Chat");
+            var candidate = AddSession(snapshot, "mic", "echo", Discord, true, false);
+            var wrongMic = AddSession(snapshot, "other-mic", "usb-mic", Discord, true, false);
+            var settings = new SettingsStore(path);
+            int writes = 0;
+            var fix = new SonarEchoFix(settings, () => snapshot, (session, muted) => { writes++; return true; });
+            fix.Toggle();
+            Assert(fix.Update(false).ManagedCount == 0 && writes == 0, "No mute without separate Sonar listening.");
+            var chat = AddSession(snapshot, "chat", "listen", Discord, true, false);
+            snapshot.SkippedEndpoints = 1;
+            Assert(fix.Update(false).ManagedCount == 0 && writes == 0, "Incomplete scans do not introduce a mute.");
+            snapshot.SkippedEndpoints = 0;
+            var alternate = AddSession(snapshot, "mic", "secondary-client", "DiscordCanary.exe", true, false);
+            AddSession(snapshot, "chat", "secondary-chat", "DiscordCanary.exe", true, false);
+            Assert(fix.Update(false).ManagedCount == 0 && writes == 0, "Ambiguous routes do not introduce a mute.");
+            snapshot.Sessions.Remove(alternate);
+            Assert(fix.Update(false).ManagedCount == 1 && writes == 1 && !wrongMic.IsMuted,
+                "A unique route can be muted with an ordinary microphone untouched.");
+            snapshot.Sessions.Remove(chat);
+            Assert(fix.Update(false).ManagedCount == 0 && writes == 2 && !candidate.IsMuted,
+                "Loss of the separate listening route restores the mute.");
         }
 
-        private static AudioSessionInfo Session(string endpoint, string instance, string app, bool mute, bool active)
+        private static void CheckLegacyRecovery(string path)
         {
-            return new AudioSessionInfo {
-                EndpointId = endpoint, EndpointName = endpoint, InstanceId = instance,
-                Application = app, ProcessId = 42, IsMuted = mute, Active = active
+            var snapshot = new AudioSnapshot();
+            AddEndpoint(snapshot, "old", "Speakers (USB)");
+            File.WriteAllText(path,
+                "{\"Rule\":{\"EndpointId\":\"old\",\"Application\":\"Player.exe\"},\"Enabled\":true,\"Receipts\":["
+                + "{\"EndpointId\":\"old\",\"InstanceId\":\"legacy\",\"Application\":\"Player.exe\",\"ProcessId\":42}]}");
+            var existing = AddSession(snapshot, "old", "legacy", "Player.exe", false, true);
+            var manual = AddSession(snapshot, "old", "manual", "Player.exe", true, true);
+            var settings = new SettingsStore(path);
+            int writes = 0;
+            var fix = new SonarEchoFix(settings, () => snapshot, (session, mute) =>
+            {
+                Assert(!mute && session == existing, "An old setting cannot start the old rule.");
+                writes++;
+                return true;
+            });
+            snapshot.Endpoints.Clear();
+            snapshot.Sessions.Clear();
+            Assert(fix.Update(false).PendingRestores == 1 && fix.NeedsPolling, "Unavailable recovery remains queued.");
+            AddEndpoint(snapshot, "old", "Speakers (USB)");
+            snapshot.Sessions.AddRange(new[] { existing, manual });
+            Assert(fix.Update(false).PendingRestores == 0 && writes == 1 && !fix.Armed && manual.IsMuted,
+                "An interrupted old session can be recovered without reviving the old rule.");
+        }
+
+        private static void AddEndpoint(AudioSnapshot snapshot, string id, string name)
+        {
+            snapshot.Endpoints.Add(new AudioEndpointInfo { Id = id, Name = name });
+        }
+
+        private static AudioSessionInfo AddSession(AudioSnapshot snapshot, string endpoint, string instance,
+            string app, bool active, bool mute)
+        {
+            var session = new AudioSessionInfo {
+                EndpointId = endpoint, InstanceId = instance, Application = app, ProcessId = 42,
+                Active = active, IsMuted = mute
             };
+            snapshot.Sessions.Add(session);
+            return session;
         }
 
         private static void Assert(bool condition, string message)

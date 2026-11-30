@@ -10,16 +10,19 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("RouteQuiet")]
-[assembly: AssemblyDescription("Playback-session control for Windows")]
-[assembly: AssemblyProduct("RouteQuiet")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyTitle(RouteQuiet.Program.DisplayName)]
+[assembly: AssemblyDescription("Sonar and Discord screen-share echo fix for Windows")]
+[assembly: AssemblyProduct(RouteQuiet.Program.DisplayName)]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyInformationalVersion("0.2.0-preview")]
 
 namespace RouteQuiet
 {
     internal static class Program
     {
+        internal const string DisplayName = "Screen Share Echo Fix";
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -31,8 +34,8 @@ namespace RouteQuiet
                 if (!firstInstance)
                 {
                     if (!background)
-                        MessageBox.Show("RouteQuiet is already running. Open it from the notification area.",
-                            "RouteQuiet", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(DisplayName + " is already running. Open it from the notification area.",
+                            DisplayName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
 
@@ -47,24 +50,27 @@ namespace RouteQuiet
     internal sealed class TrayApplication : ApplicationContext
     {
         private readonly MainWindow window;
-        private readonly AudioPolicy policy;
+        private readonly SonarEchoFix fix;
         private readonly NotifyIcon tray;
         private readonly Icon icon;
+        private readonly ToolStripMenuItem fixMenu;
+        private readonly ToolStripMenuItem startupMenu;
         private readonly System.Windows.Forms.Timer refreshTimer;
         private readonly SemaphoreSlim operation = new SemaphoreSlim(1, 1);
         private bool exiting;
         private bool disposed;
         private bool controlsBusy;
-        private string status = "Looking for Windows playback devices...";
+        private string status = SonarEchoFix.ReadyMessage;
         private int managed;
 
         public TrayApplication(bool background)
         {
             var audio = new CoreAudio();
+            // Keep prior mute receipts available after upgrading from RouteQuiet.
             var settings = new SettingsStore(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "RouteQuiet", "settings.json"));
-            policy = new AudioPolicy(settings, audio.Scan, audio.TrySetMute);
+            fix = new SonarEchoFix(settings, audio.Scan, audio.TrySetMute);
 
             icon = CreateTrayIcon();
             window = new MainWindow { Icon = icon };
@@ -79,18 +85,19 @@ namespace RouteQuiet
                     window.Hide();
                 }
             };
-            window.RefreshRequested += async () => await Refresh(false);
-            window.RuleSelected += async session => await Refresh(false, () => policy.SelectRule(session));
-            window.ClearRuleRequested += async () => await Refresh(false, () => policy.SelectRule(null));
-            window.ProtectionToggleRequested += async () => await Refresh(false, policy.Toggle);
-            window.StartupToggled += async enabled => await Refresh(false, () => LoginStartup.Set(enabled));
+            window.ToggleRequested += async () => await Refresh(false, fix.Toggle);
 
             var menu = new ContextMenuStrip();
-            menu.Items.Add("Open RouteQuiet", null, (sender, args) => window.ShowForUser());
-            menu.Items.Add("Refresh devices", null, async (sender, args) => await Refresh(false));
+            menu.Items.Add("Open " + Program.DisplayName, null, (sender, args) => window.ShowForUser());
+            fixMenu = new ToolStripMenuItem("Fix sharing echo", null, async (sender, args) =>
+                await Refresh(false, fix.Toggle));
+            menu.Items.Add(fixMenu);
+            startupMenu = new ToolStripMenuItem("Launch at sign-in", null, async (sender, args) =>
+                await Refresh(false, () => LoginStartup.Set(!LoginStartup.IsEnabled())));
+            menu.Items.Add(startupMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit and restore", null, async (sender, args) => await Quit());
-            tray = new NotifyIcon { Icon = icon, Text = "RouteQuiet", Visible = true, ContextMenuStrip = menu };
+            tray = new NotifyIcon { Icon = icon, Text = Program.DisplayName, Visible = true, ContextMenuStrip = menu };
             tray.MouseDoubleClick += (sender, args) =>
             {
                 if (args.Button == MouseButtons.Left)
@@ -98,9 +105,8 @@ namespace RouteQuiet
             };
 
             RenderState();
-            refreshTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            refreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             refreshTimer.Tick += async (sender, args) => await Refresh(true);
-            refreshTimer.Start();
             if (!background)
                 window.ShowForUser();
             window.BeginInvoke(new Action(async () => await Refresh(true)));
@@ -108,7 +114,7 @@ namespace RouteQuiet
 
         private async Task Refresh(bool automatic, Action change = null)
         {
-            if (exiting || (automatic && operation.CurrentCount == 0))
+            if (exiting || (automatic && (operation.CurrentCount == 0 || !fix.NeedsPolling)))
                 return;
 
             await operation.WaitAsync();
@@ -125,11 +131,10 @@ namespace RouteQuiet
                 {
                     if (change != null)
                         change();
-                    return policy.Update(false);
+                    return fix.Update(false);
                 });
                 managed = result.ManagedCount;
                 status = result.Status;
-                window.ApplySnapshot(result.Snapshot);
             }
             catch (Exception error)
             {
@@ -140,14 +145,21 @@ namespace RouteQuiet
                 controlsBusy = false;
                 operation.Release();
                 if (!exiting)
+                {
                     RenderState();
+                    refreshTimer.Enabled = fix.NeedsPolling;
+                }
             }
         }
 
         private void RenderState()
         {
-            window.UpdateState(policy.Rule, policy.Enabled, managed, LoginStartup.IsEnabled(), status, controlsBusy);
-            tray.Text = policy.Enabled ? "RouteQuiet - protection enabled" : "RouteQuiet - monitor only";
+            window.UpdateState(fix.Armed, controlsBusy, managed, status);
+            fixMenu.Text = fix.Armed ? "Stop fix" : "Fix sharing echo";
+            fixMenu.Enabled = !controlsBusy;
+            startupMenu.Checked = LoginStartup.IsEnabled();
+            startupMenu.Enabled = !controlsBusy;
+            tray.Text = Program.DisplayName + (fix.Armed ? " - fix on" : " - idle");
         }
 
         private async Task Quit()
@@ -160,9 +172,9 @@ namespace RouteQuiet
             await operation.WaitAsync();
             try
             {
-                PolicyResult result = await Task.Run(() => policy.Update(true));
+                PolicyResult result = await Task.Run(() => fix.Update(true));
                 if (result.PendingRestores > 0)
-                    WarnOnExit("Some sessions could not be restored. RouteQuiet will retry when it next starts.");
+                    WarnOnExit("Some sessions could not be restored. The app will retry when you next open it.");
             }
             catch (Exception error)
             {
@@ -179,7 +191,7 @@ namespace RouteQuiet
 
         private static void WarnOnExit(string message)
         {
-            MessageBox.Show(message, "RouteQuiet", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(message, Program.DisplayName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         protected override void Dispose(bool disposing)
@@ -232,6 +244,7 @@ namespace RouteQuiet
     internal static class LoginStartup
     {
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        // Reuse the existing startup slot so opting in replaces the previous executable.
         private const string EntryName = "RouteQuiet";
 
         private static string Command

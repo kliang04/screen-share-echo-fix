@@ -1,14 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
-    throw 'The 64-bit .NET Framework 4.8 C# compiler is required to build RouteQuiet.'
+    throw 'The 64-bit .NET Framework 4.8 C# compiler is required.'
 }
 
 $outputDirectory = Join-Path $PSScriptRoot 'dist'
 $sourceDirectory = Join-Path $PSScriptRoot 'src'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-$exe = Join-Path $outputDirectory 'RouteQuiet.exe'
-$manifest = Join-Path $sourceDirectory 'RouteQuiet.manifest'
+$exe = Join-Path $outputDirectory 'ScreenShareEchoFix.exe'
+$manifest = Join-Path $sourceDirectory 'ScreenShareEchoFix.manifest'
 $sources = Get-ChildItem -LiteralPath $sourceDirectory -File -Filter '*.cs' |
     Sort-Object Name | ForEach-Object FullName
 
@@ -17,6 +17,6 @@ $sources = Get-ChildItem -LiteralPath $sourceDirectory -File -Filter '*.cs' |
     /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Runtime.Serialization.dll `
     $sources
 if ($LASTEXITCODE -ne 0) {
-    throw "RouteQuiet compilation failed with exit code $LASTEXITCODE."
+    throw "Screen Share Echo Fix compilation failed with exit code $LASTEXITCODE."
 }
 Get-Item -LiteralPath $exe
